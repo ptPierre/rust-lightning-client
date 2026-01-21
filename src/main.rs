@@ -1,17 +1,23 @@
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::process::Command;
+use secp256k1::{Secp256k1, SecretKey, PublicKey, Message};
+use sha2::{Sha256, Digest};
+use bitcoin::bip32::{Xpriv, DerivationPath};
+use bitcoin::Network;
 
 #[derive(Parser)]
 #[command(name = "lnurl-client")]
-#[command(about = "LNURL client for channel requests and withdrawals")]
+#[command(about = "LNURL client for channel requests, withdrawals, and authentication")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
+#[command(rename_all = "snake_case")]
 enum Commands {
+    /// Request a channel from an LNURL server
     ChannelRequest {
         server: String,
         #[arg(long, default_value = "lightning-cli")]
@@ -20,6 +26,7 @@ enum Commands {
         network: Option<String>,
     },
 
+    /// Request a withdrawal from an LNURL server
     WithdrawRequest {
         server: String,
         amount_msat: u64,
@@ -29,6 +36,25 @@ enum Commands {
         cli_path: String,
         #[arg(long)]
         network: Option<String>,
+    },
+
+    /// Authenticate with an LNURL server (LUD-04)
+    Auth {
+        /// Server URL (e.g., http://localhost:3000)
+        server: String,
+        /// Seed phrase (BIP39 mnemonic) for key derivation
+        #[arg(long, env = "LNURL_SEED")]
+        seed: String,
+        /// Action type: register, login, link, or auth
+        #[arg(long, default_value = "login")]
+        action: String,
+    },
+
+    /// Get LNURL-auth challenge without signing (for testing)
+    AuthChallenge {
+        server: String,
+        #[arg(long, default_value = "login")]
+        action: String,
     },
 }
 
@@ -61,6 +87,20 @@ struct ChannelOpenResponse {
 
 #[derive(Debug, Deserialize)]
 struct WithdrawResponse {
+    status: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LnurlAuthResponse {
+    tag: String,
+    k1: String,
+    callback: String,
+    action: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthVerifyResponse {
     status: String,
     reason: Option<String>,
 }
@@ -102,7 +142,6 @@ fn connect_to_node(cli_path: &str, network: &Option<String>, uri: &str) -> Resul
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // CLN returns error if already connected, which is fine
         if !stderr.contains("already connected") {
             return Err(format!("connect failed: {}", stderr).into());
         }
@@ -144,6 +183,84 @@ fn create_invoice(
     Ok(resp.bolt11)
 }
 
+/// Derive the linkingKey for LNURL-auth according to the spec.
+/// The derivation path is: m/138'/0/<domain-specific-path>
+/// where domain-specific-path is derived from hashing the domain name.
+fn derive_linking_key(
+    seed_phrase: &str,
+    domain: &str,
+) -> Result<(SecretKey, PublicKey), Box<dyn std::error::Error>> {
+    use bip39::Mnemonic;
+    
+    // Parse mnemonic and derive seed
+    let mnemonic = Mnemonic::parse(seed_phrase)
+        .map_err(|e| format!("Invalid mnemonic: {}", e))?;
+    
+    let seed = mnemonic.to_seed("");
+    
+    // Create master key
+    let master = Xpriv::new_master(Network::Bitcoin, &seed)
+        .map_err(|e| format!("Failed to create master key: {}", e))?;
+    
+    // Hash the domain to get derivation material
+    // LUD-04 specifies using the full domain for derivation
+    let mut hasher = Sha256::new();
+    hasher.update(domain.as_bytes());
+    let domain_hash = hasher.finalize();
+    
+    // Use first 16 bytes of hash for 4 path components
+    // Each component is a 32-bit value (hardened)
+    let path_indices: Vec<u32> = (0..4)
+        .map(|i| {
+            let start = i * 4;
+            let bytes: [u8; 4] = domain_hash[start..start + 4].try_into().unwrap();
+            u32::from_be_bytes(bytes) & 0x7FFFFFFF // Ensure < 2^31
+        })
+        .collect();
+    
+    // Build derivation path: m/138'/<domain-derived-path>
+    let path_str = format!(
+        "m/138'/{}'/{}'/{}'/{}'",
+        path_indices[0], path_indices[1], path_indices[2], path_indices[3]
+    );
+    
+    let path: DerivationPath = path_str.parse()
+        .map_err(|e| format!("Failed to parse derivation path: {}", e))?;
+    
+    // Derive the key
+    let secp = Secp256k1::new();
+    let derived = master.derive_priv(&secp, &path)
+        .map_err(|e| format!("Failed to derive key: {}", e))?;
+    
+    let secret_key = SecretKey::from_slice(&derived.private_key.secret_bytes())
+        .map_err(|e| format!("Failed to create secret key: {}", e))?;
+    
+    let public_key = PublicKey::from_secret_key(&secp, &secret_key);
+    
+    println!("Derived linkingKey for domain '{}' using path: {}", domain, path_str);
+    
+    Ok((secret_key, public_key))
+}
+
+/// Extract domain from URL for key derivation
+fn extract_domain(url: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| format!("Failed to parse URL: {}", e))?;
+    
+    let host = parsed.host_str()
+        .ok_or("URL has no host")?;
+    
+    // Include port if non-standard
+    let port = parsed.port();
+    if let Some(p) = port {
+        if (parsed.scheme() == "http" && p != 80) || (parsed.scheme() == "https" && p != 443) {
+            return Ok(format!("{}:{}", host, p));
+        }
+    }
+    
+    Ok(host.to_string())
+}
+
 async fn channel_request(server: &str, cli_path: &str, network: &Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::Client::new();
     
@@ -162,9 +279,14 @@ async fn channel_request(server: &str, cli_path: &str, network: &Option<String>)
     println!("Local node ID: {}", local_node_id);
 
     println!("Requesting channel open...");
+    let callback_url = url::Url::parse(&resp.callback)?;
+    let base = format!("{}://{}", callback_url.scheme(), callback_url.host_str().unwrap_or(""));
+    let port = callback_url.port().map(|p| format!(":{}", p)).unwrap_or_default();
+    let path = callback_url.path();
+    
     let open_url = format!(
-        "{}/open-channel?remoteid={}&k1={}",
-        server.trim_end_matches('/'),
+        "{}{}{}?remoteid={}&k1={}",
+        base, port, path,
         local_node_id,
         resp.k1
     );
@@ -216,9 +338,14 @@ async fn withdraw_request(
     println!("Invoice created: {}...", &bolt11[..50.min(bolt11.len())]);
 
     println!("Submitting withdrawal request...");
+    let callback_url = url::Url::parse(&resp.callback)?;
+    let base = format!("{}://{}", callback_url.scheme(), callback_url.host_str().unwrap_or(""));
+    let port = callback_url.port().map(|p| format!(":{}", p)).unwrap_or_default();
+    let path = callback_url.path();
+    
     let withdraw_url = format!(
-        "{}/withdraw?k1={}&pr={}",
-        server.trim_end_matches('/'),
+        "{}{}{}?k1={}&pr={}",
+        base, port, path,
         resp.k1,
         bolt11
     );
@@ -234,6 +361,88 @@ async fn withdraw_request(
     Ok(())
 }
 
+async fn auth_challenge(server: &str, action: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    
+    println!("Requesting auth challenge from {}...", server);
+    let url = format!("{}/lnurl-auth?action={}", server.trim_end_matches('/'), action);
+    let resp: LnurlAuthResponse = client.get(&url).send().await?.json().await?;
+    
+    println!("Received LNURL-auth challenge:");
+    println!("  Tag: {}", resp.tag);
+    println!("  k1: {}", resp.k1);
+    println!("  Callback: {}", resp.callback);
+    if let Some(action) = resp.action {
+        println!("  Action: {}", action);
+    }
+    
+    Ok(())
+}
+
+async fn auth(server: &str, seed: &str, action: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let secp = Secp256k1::new();
+    
+    // Step 1: Get the auth challenge
+    println!("Step 1: Requesting auth challenge from {}...", server);
+    let url = format!("{}/lnurl-auth?action={}", server.trim_end_matches('/'), action);
+    let resp: LnurlAuthResponse = client.get(&url).send().await?.json().await?;
+    
+    println!("Received LNURL-auth challenge:");
+    println!("  k1: {}", resp.k1);
+    println!("  Callback: {}", resp.callback);
+    if let Some(ref action) = resp.action {
+        println!("  Action: {}", action);
+    }
+    
+    // Step 2: Derive the linking key based on the callback domain
+    let domain = extract_domain(&resp.callback)?;
+    println!("\nStep 2: Deriving linkingKey for domain '{}'...", domain);
+    
+    let (secret_key, public_key) = derive_linking_key(seed, &domain)?;
+    let pubkey_hex = hex::encode(public_key.serialize());
+    println!("  linkingKey (pubkey): {}", pubkey_hex);
+    
+    // Step 3: Sign the k1 challenge
+    println!("\nStep 3: Signing k1 challenge...");
+    let k1_bytes = hex::decode(&resp.k1)?;
+    if k1_bytes.len() != 32 {
+        return Err(format!("Invalid k1 length: expected 32 bytes, got {}", k1_bytes.len()).into());
+    }
+    
+    let message = Message::from_digest_slice(&k1_bytes)
+        .map_err(|e| format!("Failed to create message: {}", e))?;
+    
+    let signature = secp.sign_ecdsa(&message, &secret_key);
+    let sig_der = signature.serialize_der();
+    let sig_hex = hex::encode(&sig_der);
+    println!("  Signature (DER): {}...", &sig_hex[..40.min(sig_hex.len())]);
+    
+    // Step 4: Send the verification request
+    println!("\nStep 4: Verifying signature with server...");
+    
+    // Parse callback URL and add parameters
+    let mut callback = url::Url::parse(&resp.callback)?;
+    callback.query_pairs_mut()
+        .append_pair("k1", &resp.k1)
+        .append_pair("sig", &sig_hex)
+        .append_pair("key", &pubkey_hex);
+    
+    let verify_url = callback.to_string();
+    println!("  Request URL: {}", verify_url);
+    
+    let verify_resp: AuthVerifyResponse = client.get(&verify_url).send().await?.json().await?;
+    
+    if verify_resp.status == "OK" {
+        println!("\n✓ Authentication successful!");
+        println!("  You are now logged in with linkingKey: {}", pubkey_hex);
+    } else {
+        println!("\n✗ Authentication failed: {}", verify_resp.reason.unwrap_or_default());
+    }
+    
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -244,6 +453,12 @@ async fn main() {
         }
         Commands::WithdrawRequest { server, amount_msat, description, cli_path, network } => {
             withdraw_request(&server, amount_msat, &description, &cli_path, &network).await
+        }
+        Commands::Auth { server, seed, action } => {
+            auth(&server, &seed, &action).await
+        }
+        Commands::AuthChallenge { server, action } => {
+            auth_challenge(&server, &action).await
         }
     };
 
