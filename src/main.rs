@@ -17,7 +17,7 @@ struct Cli {
 #[derive(Subcommand)]
 #[command(rename_all = "snake_case")]
 enum Commands {
-    /// Request a channel from an LNURL server
+    // Request a channel from an LNURL server
     ChannelRequest {
         server: String,
         #[arg(long, default_value = "lightning-cli")]
@@ -26,7 +26,7 @@ enum Commands {
         network: Option<String>,
     },
 
-    /// Request a withdrawal from an LNURL server
+    // Request a withdrawal from an LNURL server
     WithdrawRequest {
         server: String,
         amount_msat: u64,
@@ -38,19 +38,19 @@ enum Commands {
         network: Option<String>,
     },
 
-    /// Authenticate with an LNURL server (LUD-04)
+    // Authenticate with an LNURL server (LUD-04)
     Auth {
-        /// Server URL (e.g., http://localhost:3000)
+        // Server URL (like http://localhost:3000)
         server: String,
-        /// Seed phrase (BIP39 mnemonic) for key derivation
+        // Seed phrase (BIP39 mnemonic) for key derivation
         #[arg(long, env = "LNURL_SEED")]
         seed: String,
-        /// Action type: register, login, link, or auth
+        // Action type: register, login, link, or auth
         #[arg(long, default_value = "login")]
         action: String,
     },
 
-    /// Get LNURL-auth challenge without signing (for testing)
+    // Get LNURL-auth challenge without signing (for testing)
     AuthChallenge {
         server: String,
         #[arg(long, default_value = "login")]
@@ -183,9 +183,9 @@ fn create_invoice(
     Ok(resp.bolt11)
 }
 
-/// Derive the linkingKey for LNURL-auth according to the spec.
-/// The derivation path is: m/138'/0/<domain-specific-path>
-/// where domain-specific-path is derived from hashing the domain name.
+// Derive the linkingKey for LNURL-auth according to spec
+// The derivation path is: m/138'/0/<domain-specific-path>
+// where domain-specific-path is derived from hashing the domain name.
 fn derive_linking_key(
     seed_phrase: &str,
     domain: &str,
@@ -242,7 +242,7 @@ fn derive_linking_key(
     Ok((secret_key, public_key))
 }
 
-/// Extract domain from URL for key derivation
+// Extract domain from URL for key derivation
 fn extract_domain(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     let parsed = url::Url::parse(url)
         .map_err(|e| format!("Failed to parse URL: {}", e))?;
