@@ -56,6 +56,15 @@ enum Commands {
         #[arg(long, default_value = "login")]
         action: String,
     },
+
+    // Authenticate with teacher's server using CLN signmessage
+    TeacherAuth {
+        server: String,
+        #[arg(long, default_value = "lightning-cli")]
+        cli_path: String,
+        #[arg(long)]
+        network: Option<String>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +117,23 @@ struct AuthVerifyResponse {
 #[derive(Debug, Deserialize)]
 struct GetInfoResponse {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeacherAuthChallengeResponse {
+    k1: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignMessageResponse {
+    zbase: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeacherAuthResponseResult {
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 fn build_cli_cmd(cli_path: &str, network: &Option<String>) -> Command {
@@ -263,11 +289,12 @@ fn extract_domain(url: &str) -> Result<String, Box<dyn std::error::Error>> {
 
 async fn channel_request(server: &str, cli_path: &str, network: &Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::Client::new();
-    
+    let server = server.trim_end_matches('/');
+
     println!("Requesting channel info from {}...", server);
-    let url = format!("{}/channel-request", server.trim_end_matches('/'));
+    let url = format!("{}/request-channel", server);
     let resp: ChannelRequestResponse = client.get(&url).send().await?.json().await?;
-    
+
     println!("Received channel request:");
     println!("  URI: {}", resp.uri);
     println!("  Callback: {}", resp.callback);
@@ -278,15 +305,15 @@ async fn channel_request(server: &str, cli_path: &str, network: &Option<String>)
     let local_node_id = get_local_node_id(cli_path, network)?;
     println!("Local node ID: {}", local_node_id);
 
+    // Use original server URL with the callback path
+    // (the callback in the response may point to an internal IP)
+    let callback_path = url::Url::parse(&resp.callback)?;
+    let path = callback_path.path();
+
     println!("Requesting channel open...");
-    let callback_url = url::Url::parse(&resp.callback)?;
-    let base = format!("{}://{}", callback_url.scheme(), callback_url.host_str().unwrap_or(""));
-    let port = callback_url.port().map(|p| format!(":{}", p)).unwrap_or_default();
-    let path = callback_url.path();
-    
     let open_url = format!(
-        "{}{}{}?remoteid={}&k1={}",
-        base, port, path,
+        "{}{}?remoteid={}&k1={}",
+        server, path,
         local_node_id,
         resp.k1
     );
@@ -316,11 +343,12 @@ async fn withdraw_request(
     network: &Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::Client::new();
-    
+    let server = server.trim_end_matches('/');
+
     println!("Requesting withdrawal info from {}...", server);
-    let url = format!("{}/withdraw-request", server.trim_end_matches('/'));
+    let url = format!("{}/request-withdraw", server);
     let resp: WithdrawRequestResponse = client.get(&url).send().await?.json().await?;
-    
+
     println!("Received withdraw request:");
     println!("  Min withdrawable: {} msat", resp.min_withdrawable);
     println!("  Max withdrawable: {} msat", resp.max_withdrawable);
@@ -337,15 +365,14 @@ async fn withdraw_request(
     let bolt11 = create_invoice(cli_path, network, amount_msat, description)?;
     println!("Invoice created: {}...", &bolt11[..50.min(bolt11.len())]);
 
+    // Use original server URL with the callback path
+    let callback_path = url::Url::parse(&resp.callback)?;
+    let path = callback_path.path();
+
     println!("Submitting withdrawal request...");
-    let callback_url = url::Url::parse(&resp.callback)?;
-    let base = format!("{}://{}", callback_url.scheme(), callback_url.host_str().unwrap_or(""));
-    let port = callback_url.port().map(|p| format!(":{}", p)).unwrap_or_default();
-    let path = callback_url.path();
-    
     let withdraw_url = format!(
-        "{}{}{}?k1={}&pr={}",
-        base, port, path,
+        "{}{}?k1={}&pr={}",
+        server, path,
         resp.k1,
         bolt11
     );
@@ -443,6 +470,60 @@ async fn auth(server: &str, seed: &str, action: &str) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+fn sign_message(cli_path: &str, network: &Option<String>, message: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let output = build_cli_cmd(cli_path, network)
+        .arg("signmessage")
+        .arg(message)
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("signmessage failed: {}", stderr).into());
+    }
+
+    let resp: SignMessageResponse = serde_json::from_slice(&output.stdout)?;
+    Ok(resp.zbase)
+}
+
+async fn teacher_auth(server: &str, cli_path: &str, network: &Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let server = server.trim_end_matches('/');
+
+    // Step 1: Get k1 from /auth-challenge
+    println!("Step 1: Requesting auth challenge from {}...", server);
+    let url = format!("{}/auth-challenge", server);
+    let resp: TeacherAuthChallengeResponse = client.get(&url).send().await?.json().await?;
+    println!("  k1: {}", resp.k1);
+
+    // Step 2: Get our node pubkey
+    println!("\nStep 2: Getting node pubkey...");
+    let pubkey = get_local_node_id(cli_path, network)?;
+    println!("  pubkey: {}", pubkey);
+
+    // Step 3: Sign k1 with our node key using lightning-cli signmessage
+    println!("\nStep 3: Signing k1 with node key (signmessage)...");
+    let zbase = sign_message(cli_path, network, &resp.k1)?;
+    println!("  zbase signature: {}", zbase);
+
+    // Step 4: Call /auth-response with k1, signature (zbase), pubkey
+    println!("\nStep 4: Sending auth response...");
+    let auth_url = format!(
+        "{}/auth-response?k1={}&signature={}&pubkey={}",
+        server, resp.k1, zbase, pubkey
+    );
+    println!("  URL: {}", auth_url);
+
+    let auth_resp: TeacherAuthResponseResult = client.get(&auth_url).send().await?.json().await?;
+
+    if auth_resp.status == "OK" {
+        println!("\nAuthentication successful!");
+    } else {
+        println!("\nAuthentication failed: {}", auth_resp.reason.unwrap_or_default());
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -459,6 +540,9 @@ async fn main() {
         }
         Commands::AuthChallenge { server, action } => {
             auth_challenge(&server, &action).await
+        }
+        Commands::TeacherAuth { server, cli_path, network } => {
+            teacher_auth(&server, &cli_path, &network).await
         }
     };
 
